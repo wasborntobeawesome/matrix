@@ -46,6 +46,79 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULTS = {"mode": "managed", "url": "http://127.0.0.1:8188", "port": 8188, "autostart": True, "vram_mode": "auto",
             "reserve_vram_gb": 1.0, "custom_nodes": False, "extra_args": ""}
 VRAM_MODES = {"auto": [], "lowvram": ["--lowvram"], "novram": ["--novram"], "highvram": ["--highvram"]}
+# An external ComfyUI must be on this PC unless the user explicitly allows other hosts (env, comma-separated):
+#   STUDIO_COMFY_HOSTS=192.168.1.20,gpu-box.local   (or * for any host)
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+REMOTE_HOSTS = {h.strip().lower() for h in os.environ.get("STUDIO_COMFY_HOSTS", "").split(",") if h.strip()}
+# extra_args may tune ComfyUI (precision, attention, caching, VRAM), but not re-open it to the network, move its
+# folders, load other code or write files. An ALLOWLIST, compared exactly: ComfyUI parses its flags with argparse,
+# which also accepts any unambiguous prefix ("--liste 0.0.0.0" = --listen), so a blocklist of names leaks.
+SAFE_FLAGS = frozenset("""
+    --cuda-malloc --disable-cuda-malloc --force-fp32 --force-fp16 --fp32-unet --fp64-unet --bf16-unet --fp16-unet
+    --fp8_e4m3fn-unet --fp8_e5m2-unet --fp8_e8m0fnu-unet --fp16-vae --fp32-vae --bf16-vae --cpu-vae
+    --fp8_e4m3fn-text-enc --fp8_e5m2-text-enc --fp16-text-enc --fp32-text-enc --bf16-text-enc --fp16-intermediates
+    --force-channels-last --supports-fp8-compute --enable-triton-backend --disable-triton-backend
+    --cache-classic --cache-none --high-ram --use-split-cross-attention --use-quad-cross-attention
+    --use-pytorch-cross-attention --use-sage-attention --use-flash-attention --use-ck-attention --disable-xformers
+    --force-upcast-attention --dont-upcast-attention --gpu-only --highvram --lowvram --novram --cpu
+    --disable-nvml-pressure --disable-async-offload --disable-dynamic-vram --enable-dynamic-vram --fast-disk
+    --disable-fast-disk --disable-cuda-graphs --disable-comfy-compiler --force-non-blocking --disable-smart-memory
+    --deterministic --disable-pinned-memory --mmap-torch-files --disable-mmap --disable-metadata
+    --disable-all-custom-nodes --disable-partner-nodes --offline --disable-api-nodes --disable-product-tips
+""".split())
+# flags that take values: how many (None = any number, "?" = zero or one)
+SAFE_VALUE_FLAGS = {"--cuda-device": 1, "--default-device": 1, "--cache-lru": 1, "--cache-ram": None,
+                    "--vram-headroom": 1, "--async-offload": "?", "--preview-size": 1, "--max-upload-size": 1,
+                    "--default-hashing-function": 1, "--fast": None}
+ARG_RE = re.compile(r"^(--[a-z0-9][a-z0-9_-]*(=[\w.:,+-]*)?|[\w.:,+-]+)$", re.I)
+
+
+def check_url(u: str) -> str:
+    """http(s)://host[:port] of an external ComfyUI; loopback only unless STUDIO_COMFY_HOSTS allows the host."""
+    u = str(u or "").strip().rstrip("/")
+    p = urllib.parse.urlparse(u)
+    host = (p.hostname or "").lower()
+    if p.scheme not in ("http", "https") or not host or p.username or p.password or p.query or p.fragment \
+            or (p.path not in ("", "/")):
+        raise ValueError("url must look like http://127.0.0.1:8188")
+    try:
+        p.port
+    except ValueError:
+        raise ValueError("url: bad port") from None
+    if host not in LOOPBACK and not host.startswith("127.") and "*" not in REMOTE_HOSTS and host not in REMOTE_HOSTS:
+        raise ValueError(f"only a ComfyUI on this PC (127.0.0.1 / localhost) is allowed; to use {host}, start the "
+                         "studio with STUDIO_COMFY_HOSTS=" + host)
+    return u
+
+
+def check_args(extra: str) -> str:
+    """Only SAFE_FLAGS / SAFE_VALUE_FLAGS, written out in full (no argparse abbreviations, no single-dash forms),
+    and values only after a flag that takes them."""
+    extra = str(extra or "").strip()[:300]
+    try:
+        toks = shlex.split(extra, posix=False)
+    except ValueError:
+        raise ValueError("extra_args: unbalanced quotes") from None
+    room = 0                                   # values the previous flag can still take (None = any number)
+    for t in toks:
+        if not ARG_RE.match(t):
+            raise ValueError(f"extra_args: '{t}' is not allowed (plain --flags and values only)")
+        if t.startswith("-"):
+            name, eq, _ = t.partition("=")
+            if name in SAFE_FLAGS and not eq:
+                room = 0
+            elif name in SAFE_VALUE_FLAGS:
+                n = SAFE_VALUE_FLAGS[name]
+                room = 0 if eq else (1 if n == "?" else n)
+            else:
+                raise ValueError(f"extra_args: {name} is not allowed (managed by the studio, or not a known safe "
+                                 "ComfyUI flag — write flags out in full)")
+        else:
+            if room == 0:
+                raise ValueError(f"extra_args: '{t}' is a value without a flag that takes it")
+            if room is not None:
+                room -= 1
+    return extra
 SAMPLERS = ("KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced")
 
 
@@ -87,18 +160,20 @@ class Comfy:
             d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             d = {}
-        return {**DEFAULTS, **{k: d[k] for k in DEFAULTS if k in d}}
+        s = {**DEFAULTS, **{k: d[k] for k in DEFAULTS if k in d}}
+        for k, chk in (("url", check_url), ("extra_args", check_args)):   # a hand-edited file obeys the same rules
+            try:
+                s[k] = chk(s[k])
+            except (ValueError, TypeError):
+                s[k] = DEFAULTS[k]
+        return s
 
     def update(self, d: dict) -> dict:
         s = dict(self.settings)
         if d.get("mode") in ("managed", "external"):
             s["mode"] = d["mode"]
         if d.get("url"):
-            u = str(d["url"]).strip().rstrip("/")
-            p = urllib.parse.urlparse(u)
-            if p.scheme not in ("http", "https") or not p.netloc:
-                raise ValueError("url must look like http://127.0.0.1:8188")
-            s["url"] = u
+            s["url"] = check_url(d["url"])
         if d.get("port") not in (None, ""):
             s["port"] = max(1024, min(65535, int(d["port"])))
         for k in ("autostart", "custom_nodes"):
@@ -109,7 +184,7 @@ class Comfy:
         if d.get("reserve_vram_gb") not in (None, ""):
             s["reserve_vram_gb"] = round(max(0.0, min(8.0, float(d["reserve_vram_gb"]))), 2)
         if "extra_args" in d:
-            s["extra_args"] = str(d["extra_args"] or "")[:300]
+            s["extra_args"] = check_args(d["extra_args"])
         self.settings = s
         L.LIB.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(s, indent=1), encoding="utf-8")
@@ -166,7 +241,9 @@ class Comfy:
     # ------------------------------------------------------------ managed server
     def command(self) -> list[str]:
         s = self.settings
-        cmd = [str(PY), str(MAIN), "--listen", "127.0.0.1", "--port", str(s["port"]),
+        # the user's extra flags first: the studio's own (listen address, port, folders) come last and win
+        extra = shlex.split(s["extra_args"], posix=False) if s["extra_args"].strip() else []
+        cmd = [str(PY), str(MAIN), *extra, "--listen", "127.0.0.1", "--port", str(s["port"]),
                "--extra-model-paths-config", str(HOME / "extra_model_paths.yaml"),
                "--output-directory", str(HOME / "output"), "--input-directory", str(HOME / "input"),
                "--temp-directory", str(HOME / "temp"), "--user-directory", str(HOME / "user"),
@@ -174,8 +251,6 @@ class Comfy:
                "--reserve-vram", str(s["reserve_vram_gb"]), *VRAM_MODES.get(s["vram_mode"], [])]
         if not s["custom_nodes"]:
             cmd.append("--disable-all-custom-nodes")
-        if s["extra_args"].strip():
-            cmd += shlex.split(s["extra_args"], posix=False)
         return cmd
 
     def _adopt(self) -> None:
